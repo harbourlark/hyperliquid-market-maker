@@ -1,0 +1,45 @@
+{
+  "name": "hyperliquid-market-maker",
+  "version": "1.0.0",
+  "description": "TypeScript market making bot for Hyperliquid perpetuals: Avellaneda-Stoikov reservation price and spread, inventory skew, post-only ALO quotes, dry-run simulation on the live WebSocket feeds, built with @siebly/hyperliquid-api.",
+  "type": "module",
+  "bin": {
+    "hl-mm": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "clean": "node scripts/clean.mjs",
+    "build": "npm run clean && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run clean && tsc -p tsconfig.json && node --test \"dist/test/*.test.js\"",
+    "start": "node dist/cli.js",
+    "prepack": "npm run build"
+  },
+  "keywords": [
+    "hyperliquid",
+    "hyperliquid-api",
+    "market-making",
+    "market-maker",
+    "avellaneda-stoikov",
+    "trading-bot",
+    "perpetuals",
+    "typescript",
+    "websocket",
+    "siebly"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@siebly/hyperliquid-api": "^1.0.5"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
+  }
+}
