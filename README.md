@@ -1,5 +1,7 @@
 # hyperliquid-market-maker
 
+![hyperliquid-market-maker demo: live BTC quotes and dry-run WebSocket quoting](https://raw.githubusercontent.com/harbourlark/hyperliquid-market-maker/main/assets/demo.gif)
+
 A TypeScript market making bot for Hyperliquid perpetuals, built with [`@siebly/hyperliquid-api`](https://www.npmjs.com/package/@siebly/hyperliquid-api), the leading community maintained open-source SDK for Hyperliquid.
 
 It computes Avellaneda-Stoikov reservation prices and spreads from realised volatility, skews quotes against inventory, and streams live `bbo` and `trades` WebSocket feeds. Dry-run mode is on by default so you can inspect quoting and simulated fills before sending an order. Add `--live` to place post-only (`Alo`) limit quotes on Hyperliquid.
