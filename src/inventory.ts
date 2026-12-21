@@ -12,6 +12,7 @@ export interface InventoryState {
   /** Average entry price of the open position. */
   averageEntry: number;
   realisedPnl: number;
+  /** Cumulative fees paid in USD. Negative values represent net maker rebates. */
   fees: number;
   fills: number;
   boughtSize: number;
@@ -35,6 +36,11 @@ export function createInventory(position = 0, averageEntry = 0): InventoryState 
 }
 
 const EPSILON = 1e-12;
+
+/** Computes the maker fee (positive) or rebate (negative) in USD for a fill. */
+export function computeMakerFeeUsd(size: number, price: number, feeBps: number): number {
+  return size * price * (feeBps / 10_000);
+}
 
 export function applyFill(state: InventoryState, side: Side, size: number, price: number, fee = 0): FillResult {
   if (!(size > 0) || !(price > 0)) {
@@ -81,7 +87,7 @@ export function unrealisedPnl(state: InventoryState, mid: number): number {
     : (state.averageEntry - mid) * -state.position;
 }
 
-/** Realised plus unrealised profit, minus fees. */
+/** Realised plus unrealised profit, minus fees (or plus maker rebates when fees are negative). */
 export function totalPnl(state: InventoryState, mid: number): number {
   return state.realisedPnl + unrealisedPnl(state, mid) - state.fees;
 }
@@ -118,15 +124,28 @@ export function simulateTradeFills(quotes: SimulatedQuote[], tradePrice: number)
 export interface KillSwitchInput {
   sessionPnl: number;
   maxLossUsd: number;
+  peakSessionPnl?: number;
+  maxDrawdownUsd?: number;
   lastMarketUpdateMs: number;
   nowMs: number;
   staleMs: number;
+}
+
+/** Returns peak-to-trough drawdown in USD (always zero or positive). */
+export function computeDrawdownUsd(peakSessionPnl: number, sessionPnl: number): number {
+  return Math.max(0, peakSessionPnl - sessionPnl);
 }
 
 /** Returns the reason to stop quoting, or undefined when it is safe to continue. */
 export function killSwitchReason(input: KillSwitchInput): string | undefined {
   if (input.maxLossUsd > 0 && input.sessionPnl <= -input.maxLossUsd) {
     return 'session loss of ' + (-input.sessionPnl).toFixed(2) + ' USD reached the ' + input.maxLossUsd + ' USD limit';
+  }
+  if (input.maxDrawdownUsd !== undefined && input.maxDrawdownUsd > 0 && input.peakSessionPnl !== undefined) {
+    const drawdown = computeDrawdownUsd(input.peakSessionPnl, input.sessionPnl);
+    if (drawdown >= input.maxDrawdownUsd) {
+      return 'peak-to-trough drawdown of ' + drawdown.toFixed(2) + ' USD reached the ' + input.maxDrawdownUsd + ' USD limit';
+    }
   }
   if (input.staleMs > 0 && input.lastMarketUpdateMs > 0 && input.nowMs - input.lastMarketUpdateMs > input.staleMs) {
     return 'no market data for ' + Math.round((input.nowMs - input.lastMarketUpdateMs) / 1000) + ' seconds';

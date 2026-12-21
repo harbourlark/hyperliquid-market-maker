@@ -1,6 +1,6 @@
 {
   "name": "hyperliquid-market-maker",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "TypeScript market making bot for Hyperliquid perpetuals: Avellaneda-Stoikov reservation price and spread, inventory skew, post-only ALO quotes, dry-run simulation on the live WebSocket feeds, built with @siebly/hyperliquid-api.",
   "type": "module",
   "bin": {

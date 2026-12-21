@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { parseCliArgs } from '../src/args.js';
+import { computeBookMetrics } from '../src/book.js';
 import { formatPrice, formatSize } from '../src/precision.js';
 import {
   applyFill,
+  computeDrawdownUsd,
+  computeMakerFeeUsd,
   createInventory,
   killSwitchReason,
   simulateTradeFills,
@@ -18,6 +24,7 @@ import {
   validateQuoteParams,
   type QuoteParams,
 } from '../src/quotes.js';
+import { SessionLogger } from '../src/session-log.js';
 
 const params: QuoteParams = {
   gamma: 0.1,
@@ -37,6 +44,41 @@ describe('realisedVolatility', () => {
     const calm = realisedVolatility([100, 100.01, 100, 100.01, 100]);
     const wild = realisedVolatility([100, 101, 99, 101, 99]);
     assert.ok(wild > calm);
+  });
+});
+
+describe('computeBookMetrics', () => {
+  const bids = [
+    { px: '100', sz: '10' },
+    { px: '99.9', sz: '20' },
+    { px: '99.8', sz: '30' },
+  ];
+  const asks = [
+    { px: '100.1', sz: '5' },
+    { px: '100.2', sz: '5' },
+    { px: '100.3', sz: '5' },
+  ];
+
+  it('computes market spread, depth and positive bid imbalance', () => {
+    const metrics = computeBookMetrics(bids, asks, 2);
+    assert.equal(metrics.bestBid, 100);
+    assert.equal(metrics.bestAsk, 100.1);
+    assert.ok(Math.abs(metrics.mid - 100.05) < 1e-9);
+    assert.ok(Math.abs(metrics.marketSpreadBps - (0.1 / 100.05) * 10_000) < 1e-6);
+    assert.equal(metrics.depthLevels, 2);
+    assert.ok(Math.abs(metrics.bidDepthUsd - (1000 + 1998)) < 1e-6);
+    assert.ok(Math.abs(metrics.askDepthUsd - (500.5 + 501)) < 1e-6);
+    assert.ok(metrics.imbalance > 0.45 && metrics.imbalance < 0.55);
+  });
+
+  it('reports negative imbalance when asks dominate', () => {
+    const metrics = computeBookMetrics([{ px: '100', sz: '1' }], [{ px: '100.1', sz: '9' }], 5);
+    assert.ok(metrics.imbalance < -0.75);
+  });
+
+  it('rejects empty or crossed books', () => {
+    assert.throws(() => computeBookMetrics([], asks), /no top bid or ask/);
+    assert.throws(() => computeBookMetrics([{ px: '101', sz: '1' }], [{ px: '100', sz: '1' }]), /not usable/);
   });
 });
 
@@ -147,6 +189,15 @@ describe('inventory accounting', () => {
     assert.equal(state.position, 0);
     assert.equal(state.realisedPnl, 4);
   });
+
+  it('computes maker fees and negative maker rebates', () => {
+    assert.ok(Math.abs(computeMakerFeeUsd(1, 10_000, 1.5) - 1.5) < 1e-9);
+    assert.ok(Math.abs(computeMakerFeeUsd(1, 10_000, -0.3) - -0.3) < 1e-9);
+    const state = createInventory();
+    const rebate = computeMakerFeeUsd(1, 1000, -0.2);
+    applyFill(state, 'buy', 1, 1000, rebate);
+    assert.ok(totalPnl(state, 1000) > 0);
+  });
 });
 
 describe('simulateTradeFills', () => {
@@ -174,11 +225,65 @@ describe('killSwitchReason', () => {
   it('trips on the loss limit', () => {
     assert.match(killSwitchReason({ ...base, sessionPnl: -25 }) ?? '', /session loss/);
   });
+  it('trips on peak-to-trough drawdown', () => {
+    assert.equal(computeDrawdownUsd(12, 7), 5);
+    assert.equal(computeDrawdownUsd(12, 15), 0);
+    assert.match(
+      killSwitchReason({ ...base, sessionPnl: 4, peakSessionPnl: 10, maxDrawdownUsd: 6 }) ?? '',
+      /peak-to-trough drawdown/,
+    );
+    assert.equal(
+      killSwitchReason({ ...base, sessionPnl: 5, peakSessionPnl: 10, maxDrawdownUsd: 6 }),
+      undefined,
+    );
+  });
   it('trips on stale market data', () => {
     assert.match(killSwitchReason({ ...base, nowMs: 40_000 }) ?? '', /no market data/);
   });
   it('ignores the loss limit when it is off', () => {
     assert.equal(killSwitchReason({ ...base, maxLossUsd: 0, sessionPnl: -1000 }), undefined);
+  });
+});
+
+describe('SessionLogger', () => {
+  it('writes newline-delimited JSON records and creates parent directories', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hl-mm-log-'));
+    try {
+      const file = join(dir, 'nested', 'session.jsonl');
+      const logger = new SessionLogger(file);
+      logger.write({
+        type: 'session_start',
+        timestamp: '2026-12-21T15:00:00.000Z',
+        version: '1.1.0',
+        coin: 'BTC',
+        network: 'mainnet',
+        mode: 'dry-run',
+        orderUsd: 25,
+        minSpreadBps: 2,
+        maxSpreadBps: 40,
+        maxInventoryUsd: 250,
+        maxLossUsd: 25,
+        maxDrawdownUsd: 10,
+        makerFeeBps: 1.5,
+        depthLevels: 5,
+      });
+      logger.write({
+        type: 'circuit_breaker',
+        timestamp: '2026-12-21T15:00:05.000Z',
+        coin: 'BTC',
+        reason: 'peak-to-trough drawdown of 10.00 USD reached the 10 USD limit',
+        sessionPnlUsd: -10,
+        peakSessionPnlUsd: 0,
+        drawdownUsd: 10,
+      });
+      assert.equal(logger.recordsWritten, 2);
+      const lines = readFileSync(file, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+      assert.equal(lines.length, 2);
+      assert.equal(lines[0].type, 'session_start');
+      assert.equal(lines[1].type, 'circuit_breaker');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -189,16 +294,35 @@ describe('parseCliArgs', () => {
     if (parsed.command === 'quote') {
       assert.equal(parsed.options.orderUsd, 25);
       assert.equal(parsed.options.live, false);
+      assert.equal(parsed.options.dryRun, true);
+      assert.equal(parsed.options.depthLevels, 5);
     }
   });
-  it('parses run options and inline values', () => {
-    const parsed = parseCliArgs(['run', '--coin=ETH', '--live', '--testnet', '--duration', '30', '--gamma', '0.2']);
+  it('parses run options, explicit dry-run, drawdown, maker fee and out path', () => {
+    const parsed = parseCliArgs([
+      'run', '--coin=ETH', '--dry-run', '--duration', '30', '--gamma', '0.2',
+      '--max-drawdown-usd', '10', '--maker-fee-bps', '-0.2', '--depth-levels', '10',
+      '--out', '/tmp/session.jsonl',
+    ]);
+    assert.equal(parsed.command, 'run');
+    if (parsed.command === 'run') {
+      assert.equal(parsed.options.live, false);
+      assert.equal(parsed.options.dryRun, true);
+      assert.equal(parsed.options.duration, 30);
+      assert.equal(parsed.options.gamma, 0.2);
+      assert.equal(parsed.options.maxDrawdownUsd, 10);
+      assert.equal(parsed.options.makerFeeBps, -0.2);
+      assert.equal(parsed.options.depthLevels, 10);
+      assert.equal(parsed.options.outPath, '/tmp/session.jsonl');
+    }
+  });
+  it('parses live mode options', () => {
+    const parsed = parseCliArgs(['run', '--coin=ETH', '--live', '--testnet', '--duration', '30']);
     assert.equal(parsed.command, 'run');
     if (parsed.command === 'run') {
       assert.equal(parsed.options.live, true);
+      assert.equal(parsed.options.dryRun, false);
       assert.equal(parsed.options.testnet, true);
-      assert.equal(parsed.options.duration, 30);
-      assert.equal(parsed.options.gamma, 0.2);
     }
   });
   it('shows help', () => {
@@ -208,8 +332,12 @@ describe('parseCliArgs', () => {
   it('rejects bad input', () => {
     assert.throws(() => parseCliArgs(['quote']), /--coin is required/);
     assert.throws(() => parseCliArgs(['quote', '--coin', 'BTC', '--live']), /only reads market data/);
+    assert.throws(() => parseCliArgs(['run', '--coin', 'BTC', '--live', '--dry-run']), /Cannot combine --live and --dry-run/);
     assert.throws(() => parseCliArgs(['run', '--coin', 'BTC', '--order-usd', '5']), /at least 10 USD/);
     assert.throws(() => parseCliArgs(['run', '--coin', 'BTC', '--min-spread-bps', '50']), /maximum spread/);
+    assert.throws(() => parseCliArgs(['run', '--coin', 'BTC', '--max-drawdown-usd', '-1']), /zero or more/);
+    assert.throws(() => parseCliArgs(['run', '--coin', 'BTC', '--maker-fee-bps', '100']), /between -50 and 50/);
+    assert.throws(() => parseCliArgs(['run', '--coin', 'BTC', '--depth-levels', '0']), /between 1 and 20/);
     assert.throws(() => parseCliArgs(['run', '--coin', 'BTC', '--gamma', 'abc']), /must be a number/);
     assert.throws(() => parseCliArgs(['dance']), /Unknown command/);
     assert.throws(() => parseCliArgs(['run', '--coin', 'BTC', '--colour', 'red']), /Unknown option/);

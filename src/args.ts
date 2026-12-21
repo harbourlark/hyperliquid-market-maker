@@ -4,38 +4,44 @@ import { validateQuoteParams } from './quotes.js';
 export const USAGE = `hyperliquid-market-maker: Avellaneda-Stoikov market making bot for Hyperliquid perpetuals
 
 Usage:
-  hl-mm quote  --coin <COIN> [options]            Show the current Avellaneda-Stoikov quotes for a market
+  hl-mm quote  --coin <COIN> [options]            Show current quotes and L2 book metrics for a market
   hl-mm run    --coin <COIN> [options]            Quote on the live WebSocket feeds (dry-run by default)
   hl-mm status [--coin <COIN>] [--address 0x...]  Show account equity, inventory and open orders
   hl-mm cancel [--coin <COIN>] [--live]           Cancel open orders (dry-run lists them)
 
 Quoting options:
-  --coin <COIN>            Perpetual to quote, for example BTC, ETH or HYPE (required)
-  --order-usd <USD>        Notional per quote (default 25, minimum 10)
-  --gamma <N>              Risk aversion (default 0.1)
-  --kappa <N>              Order arrival decay (default 1.5)
-  --horizon <MINUTES>      Risk horizon (default 10)
-  --min-spread-bps <BPS>   Minimum full spread (default 2)
-  --max-spread-bps <BPS>   Maximum full spread (default 40)
-  --max-inventory-usd <N>  Inventory cap per side (default 250)
-  --max-loss-usd <USD>     Kill switch on session loss (default 25, 0 turns it off)
-  --requote-bps <BPS>      Keep a resting quote within this distance of the target (default 1)
-  --refresh <SECONDS>      Minimum seconds between requotes (default 2)
-  --stale <SECONDS>        Kill switch when market data stops (default 30)
-  --vol-window <MINUTES>   One minute candles used for volatility (default 60)
-  --inventory <COINS>      Starting inventory for quote and dry-run (default 0, or the live position)
-  --duration <SECONDS>     Stop run after this many seconds (default: run until Ctrl+C)
-  --address <0x...>        Account address (or HYPERLIQUID_ACCOUNT_ADDRESS)
+  --coin <COIN>              Perpetual to quote, for example BTC, ETH or HYPE (required)
+  --order-usd <USD>          Notional per quote (default 25, minimum 10)
+  --gamma <N>                Risk aversion (default 0.1)
+  --kappa <N>                Order arrival decay (default 1.5)
+  --horizon <MINUTES>        Risk horizon (default 10)
+  --min-spread-bps <BPS>     Minimum full spread (default 2)
+  --max-spread-bps <BPS>     Maximum full spread (default 40)
+  --max-inventory-usd <N>    Inventory cap per side (default 250)
+  --max-loss-usd <USD>       Kill switch on session loss (default 25, 0 turns it off)
+  --max-drawdown-usd <USD>   Circuit breaker on peak-to-trough drawdown (default 0, off)
+  --maker-fee-bps <BPS>      Dry-run maker fee or negative rebate in bps (default 1.5)
+  --depth-levels <N>         L2 order book levels per side for depth and imbalance (default 5)
+  --requote-bps <BPS>        Keep a resting quote within this distance of the target (default 1)
+  --refresh <SECONDS>        Minimum seconds between requotes (default 2)
+  --stale <SECONDS>          Kill switch when market data stops (default 30)
+  --vol-window <MINUTES>     One minute candles used for volatility (default 60)
+  --inventory <COINS>        Starting inventory for quote and dry-run (default 0, or the live position)
+  --duration <SECONDS>       Stop run after this many seconds (default: run until Ctrl+C)
+  --out <PATH>               Export quotes, fills and session summary as JSONL
+  --address <0x...>          Account address (or HYPERLIQUID_ACCOUNT_ADDRESS)
 
 Modes:
-  --live                   Place real post-only orders (needs HYPERLIQUID_PRIVATE_KEY)
-  --testnet                Use Hyperliquid testnet
-  --json                   Print quote as JSON
-  -h, --help               Show this help`;
+  --dry-run                  Simulate quoting on live feeds without submitting orders (default)
+  --live                     Place real post-only orders (needs HYPERLIQUID_PRIVATE_KEY)
+  --testnet                  Use Hyperliquid testnet
+  --json                     Print quote as JSON
+  -h, --help                 Show this help`;
 
 export interface CommonOptions {
   testnet: boolean;
   live: boolean;
+  dryRun: boolean;
   json: boolean;
   address?: string;
 }
@@ -43,15 +49,19 @@ export interface CommonOptions {
 export interface QuoteOptions extends CommonOptions, QuoteParams {
   coin: string;
   volWindow: number;
+  depthLevels: number;
   inventory?: number;
 }
 
 export interface RunOptions extends QuoteOptions {
   maxLossUsd: number;
+  maxDrawdownUsd: number;
+  makerFeeBps: number;
   requoteBps: number;
   refreshSeconds: number;
   staleSeconds: number;
   duration?: number;
+  outPath?: string;
 }
 
 export interface StatusOptions extends CommonOptions {
@@ -69,7 +79,7 @@ export type ParsedArgs =
   | { command: 'status'; options: StatusOptions }
   | { command: 'cancel'; options: CancelOptions };
 
-const BOOLEAN_FLAGS = new Set(['live', 'testnet', 'json', 'help', 'h']);
+const BOOLEAN_FLAGS = new Set(['live', 'dry-run', 'testnet', 'json', 'help', 'h']);
 
 interface RawFlags {
   values: Map<string, string>;
@@ -125,7 +135,8 @@ function optionalNumber(flags: RawFlags, name: string): number | undefined {
 
 const KNOWN = new Set([
   'coin', 'order-usd', 'gamma', 'kappa', 'horizon', 'min-spread-bps', 'max-spread-bps', 'max-inventory-usd',
-  'max-loss-usd', 'requote-bps', 'refresh', 'stale', 'vol-window', 'inventory', 'duration', 'address',
+  'max-loss-usd', 'max-drawdown-usd', 'maker-fee-bps', 'depth-levels', 'requote-bps', 'refresh', 'stale',
+  'vol-window', 'inventory', 'duration', 'out', 'address',
 ]);
 
 function checkKnown(flags: RawFlags): void {
@@ -137,10 +148,16 @@ function checkKnown(flags: RawFlags): void {
 }
 
 function common(flags: RawFlags): CommonOptions {
+  const live = flags.booleans.has('live');
+  const explicitDryRun = flags.booleans.has('dry-run');
+  if (live && explicitDryRun) {
+    throw new Error('Cannot combine --live and --dry-run. Choose one mode.');
+  }
   const address = flags.values.get('address');
   return {
     testnet: flags.booleans.has('testnet'),
-    live: flags.booleans.has('live'),
+    live,
+    dryRun: !live,
     json: flags.booleans.has('json'),
     ...(address !== undefined ? { address } : {}),
   };
@@ -157,6 +174,7 @@ function requireCoin(flags: RawFlags): string {
 function quoteOptions(flags: RawFlags): QuoteOptions {
   const base = common(flags);
   const orderUsd = numberFlag(flags, 'order-usd', 25);
+  const depthLevels = Math.round(numberFlag(flags, 'depth-levels', 5));
   const options: QuoteOptions = {
     ...base,
     coin: requireCoin(flags),
@@ -168,6 +186,7 @@ function quoteOptions(flags: RawFlags): QuoteOptions {
     maxSpreadBps: numberFlag(flags, 'max-spread-bps', 40),
     maxInventoryUsd: numberFlag(flags, 'max-inventory-usd', Math.max(250, orderUsd * 10)),
     volWindow: Math.round(numberFlag(flags, 'vol-window', 60)),
+    depthLevels,
   };
   const inventory = optionalNumber(flags, 'inventory');
   if (inventory !== undefined) {
@@ -176,6 +195,9 @@ function quoteOptions(flags: RawFlags): QuoteOptions {
   validateQuoteParams(options);
   if (options.volWindow < 5 || options.volWindow > 5000) {
     throw new Error('--vol-window must be between 5 and 5000 minutes');
+  }
+  if (options.depthLevels < 1 || options.depthLevels > 20) {
+    throw new Error('--depth-levels must be between 1 and 20');
   }
   return options;
 }
@@ -204,6 +226,8 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
       const run: RunOptions = {
         ...options,
         maxLossUsd: numberFlag(flags, 'max-loss-usd', 25),
+        maxDrawdownUsd: numberFlag(flags, 'max-drawdown-usd', 0),
+        makerFeeBps: numberFlag(flags, 'maker-fee-bps', 1.5),
         requoteBps: numberFlag(flags, 'requote-bps', 1),
         refreshSeconds: numberFlag(flags, 'refresh', 2),
         staleSeconds: numberFlag(flags, 'stale', 30),
@@ -215,8 +239,18 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
         }
         run.duration = duration;
       }
-      if (run.maxLossUsd < 0 || run.requoteBps < 0) {
-        throw new Error('--max-loss-usd and --requote-bps must be zero or more');
+      const outPath = flags.values.get('out')?.trim();
+      if (flags.values.has('out')) {
+        if (!outPath) {
+          throw new Error('--out requires a non-empty file path');
+        }
+        run.outPath = outPath;
+      }
+      if (run.maxLossUsd < 0 || run.maxDrawdownUsd < 0 || run.requoteBps < 0) {
+        throw new Error('--max-loss-usd, --max-drawdown-usd and --requote-bps must be zero or more');
+      }
+      if (run.makerFeeBps < -50 || run.makerFeeBps > 50) {
+        throw new Error('--maker-fee-bps must be between -50 and 50 basis points');
       }
       if (run.refreshSeconds < 0.5) {
         throw new Error('--refresh must be at least 0.5 seconds');

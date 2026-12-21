@@ -1,6 +1,7 @@
 import type { OrderWireInput, Trade, UserFill } from '@siebly/hyperliquid-api';
 import type { RunOptions } from '../args.js';
-import { formatNumber, formatPriceDisplay, formatSigned, formatTime, networkLabel } from '../format.js';
+import { computeBookMetrics, type BookMetrics } from '../book.js';
+import { formatNumber, formatPriceDisplay, formatSigned, formatTime, networkLabel, padTable } from '../format.js';
 import {
   createRestClient,
   createWebsocketClient,
@@ -13,15 +14,19 @@ import {
 } from '../hyperliquid.js';
 import {
   applyFill,
+  computeDrawdownUsd,
+  computeMakerFeeUsd,
   createInventory,
   killSwitchReason,
   simulateTradeFills,
   totalPnl,
+  unrealisedPnl,
   type InventoryState,
 } from '../inventory.js';
 import { readOrderOutcomes } from '../orders.js';
 import { computeQuotes, quoteStillGood, realisedVolatility, type QuotePlan, type Side } from '../quotes.js';
-import { loadBookTop } from './quote.js';
+import { SessionLogger } from '../session-log.js';
+import { loadBookMetrics } from './quote.js';
 
 interface RestingQuote {
   price: string;
@@ -31,6 +36,7 @@ interface RestingQuote {
 
 const VOL_REFRESH_MS = 60_000;
 const POSITION_SYNC_MS = 30_000;
+const PACKAGE_VERSION = '1.1.0';
 
 export async function runMarketMaker(options: RunOptions): Promise<void> {
   if (options.live) {
@@ -46,7 +52,7 @@ export async function runMarketMaker(options: RunOptions): Promise<void> {
   const coin = market.asset.name;
   const szDecimals = market.asset.szDecimals;
 
-  let book = await loadBookTop(client, coin);
+  let book: BookMetrics = await loadBookMetrics(client, coin, options.depthLevels);
   let closes = await loadVolatilityCloses(client, coin, options.volWindow);
   let sigma = realisedVolatility(closes);
   let lastVolRefresh = Date.now();
@@ -57,19 +63,43 @@ export async function runMarketMaker(options: RunOptions): Promise<void> {
     startInventory,
     options.live && options.inventory === undefined && livePosition.size !== 0
       ? livePosition.entryPrice
-      : (book.bestBid + book.bestAsk) / 2,
+      : book.mid,
   );
-  const startPnl = totalPnl(inventory, (book.bestBid + book.bestAsk) / 2);
+  const startPnl = totalPnl(inventory, book.mid);
+  const startTimeMs = Date.now();
 
-  const mode = options.live ? 'live' : 'dry-run';
+  const mode: 'live' | 'dry-run' = options.live ? 'live' : 'dry-run';
+  const logger = options.outPath ? new SessionLogger(options.outPath) : undefined;
+  logger?.write({
+    type: 'session_start',
+    timestamp: new Date(startTimeMs).toISOString(),
+    version: PACKAGE_VERSION,
+    coin,
+    network: networkLabel(options.testnet),
+    mode,
+    orderUsd: options.orderUsd,
+    minSpreadBps: options.minSpreadBps,
+    maxSpreadBps: options.maxSpreadBps,
+    maxInventoryUsd: options.maxInventoryUsd,
+    maxLossUsd: options.maxLossUsd,
+    maxDrawdownUsd: options.maxDrawdownUsd,
+    makerFeeBps: options.makerFeeBps,
+    depthLevels: options.depthLevels,
+  });
+
   console.log('Market maker for ' + coin + ' on ' + networkLabel(options.testnet) + ' (' + mode + ')');
   console.log(
     'Order size ' + options.orderUsd + ' USD, gamma ' + options.gamma + ', kappa ' + options.kappa +
       ', horizon ' + options.horizonMinutes + ' min, spread ' + options.minSpreadBps + ' to ' + options.maxSpreadBps +
       ' bps, inventory cap ' + options.maxInventoryUsd + ' USD, loss limit ' +
-      (options.maxLossUsd > 0 ? options.maxLossUsd + ' USD' : 'off'),
+      (options.maxLossUsd > 0 ? options.maxLossUsd + ' USD' : 'off') + ', drawdown limit ' +
+      (options.maxDrawdownUsd > 0 ? options.maxDrawdownUsd + ' USD' : 'off') +
+      (!options.live ? ', maker fee ' + formatSigned(options.makerFeeBps, 2) + ' bps' : ''),
   );
-  console.log('Starting inventory ' + formatNumber(inventory.position, 6) + ' ' + coin + '\n');
+  console.log(
+    'Starting inventory ' + formatNumber(inventory.position, 6) + ' ' + coin +
+      (logger ? ' | JSONL export: ' + logger.path : '') + '\n',
+  );
 
   const resting: Record<Side, RestingQuote | undefined> = { buy: undefined, sell: undefined };
   const seenFills = new Set<string>();
@@ -80,18 +110,49 @@ export async function runMarketMaker(options: RunOptions): Promise<void> {
   let stopReason: string | undefined;
   let quotesPlaced = 0;
   let requotes = 0;
+  let peakSessionPnl = 0;
+  let maxObservedDrawdownUsd = 0;
   let busy: Promise<void> = Promise.resolve();
   let stopped = false;
 
   const mid = (): number => (book.bestBid + book.bestAsk) / 2;
   const sessionPnl = (): number => totalPnl(inventory, mid()) - startPnl;
 
-  function logFill(side: Side, size: number, price: number, tag: string): void {
+  function updateDrawdownMetrics(): { pnl: number; drawdown: number } {
+    const pnl = sessionPnl();
+    if (pnl > peakSessionPnl) {
+      peakSessionPnl = pnl;
+    }
+    const drawdown = computeDrawdownUsd(peakSessionPnl, pnl);
+    if (drawdown > maxObservedDrawdownUsd) {
+      maxObservedDrawdownUsd = drawdown;
+    }
+    return { pnl, drawdown };
+  }
+
+  function logFill(side: Side, size: number, price: number, feeUsd: number, realised: number, tag: string): void {
+    const { pnl, drawdown } = updateDrawdownMetrics();
     console.log(
       '[' + formatTime() + '] ' + tag + side + ' filled: ' + formatNumber(size, 6) + ' ' + coin + ' at ' +
-        formatPriceDisplay(price) + '. Inventory ' + formatNumber(inventory.position, 6) + ', session PnL ' +
-        formatSigned(sessionPnl()) + ' USD',
+        formatPriceDisplay(price) + ' (fee ' + formatSigned(feeUsd, 4) + ' USD). Inventory ' +
+        formatNumber(inventory.position, 6) + ', session PnL ' + formatSigned(pnl, 4) + ' USD',
     );
+    logger?.write({
+      type: 'fill',
+      timestamp: new Date().toISOString(),
+      coin,
+      mode,
+      side,
+      price,
+      size,
+      notionalUsd: size * price,
+      feeUsd,
+      realisedPnlUsd: realised,
+      inventory: inventory.position,
+      sessionPnlUsd: pnl,
+      peakSessionPnlUsd: peakSessionPnl,
+      drawdownUsd: drawdown,
+    });
   }
 
   async function cancelResting(sides: Side[]): Promise<void> {
@@ -170,15 +231,27 @@ export async function runMarketMaker(options: RunOptions): Promise<void> {
     }
     lastRequote = now;
 
+    const { pnl, drawdown } = updateDrawdownMetrics();
     const reason = killSwitchReason({
-      sessionPnl: sessionPnl(),
+      sessionPnl: pnl,
       maxLossUsd: options.maxLossUsd,
+      peakSessionPnl,
+      maxDrawdownUsd: options.maxDrawdownUsd,
       lastMarketUpdateMs: lastMarketUpdate,
       nowMs: now,
       staleMs: options.staleSeconds * 1000,
     });
     if (reason) {
       stopReason = 'Kill switch: ' + reason;
+      logger?.write({
+        type: 'circuit_breaker',
+        timestamp: new Date(now).toISOString(),
+        coin,
+        reason,
+        sessionPnlUsd: pnl,
+        peakSessionPnlUsd: peakSessionPnl,
+        drawdownUsd: drawdown,
+      });
       stopped = true;
       return;
     }
@@ -241,12 +314,29 @@ export async function runMarketMaker(options: RunOptions): Promise<void> {
     const line =
       'mid ' + formatPriceDisplay(plan.mid) + ' | bid ' + (resting.buy ? formatPriceDisplay(resting.buy.price) : 'paused') +
       ' | ask ' + (resting.sell ? formatPriceDisplay(resting.sell.price) : 'paused') + ' | spread ' +
-      formatNumber(plan.spreadBps, 2) + ' bps | skew ' + formatNumber(plan.skewBps, 2) + ' bps | inv ' +
+      formatNumber(plan.spreadBps, 2) + ' bps | book ' + formatNumber(book.marketSpreadBps, 2) + ' bps | imb ' +
+      formatSigned(book.imbalance, 2) + ' | skew ' + formatSigned(plan.skewBps, 2) + ' bps | inv ' +
       formatNumber(inventory.position, 6);
     if ((toCancel.length > 0 || toPlace.length > 0) && line !== lastPrinted) {
       const prefix = options.live ? '' : '[dry-run] ';
       console.log('[' + formatTime() + '] ' + prefix + 'quotes ' + line);
       lastPrinted = line;
+      logger?.write({
+        type: 'quote',
+        timestamp: new Date().toISOString(),
+        coin,
+        mid: plan.mid,
+        marketSpreadBps: book.marketSpreadBps,
+        bookImbalance: book.imbalance,
+        bidDepthUsd: book.bidDepthUsd,
+        askDepthUsd: book.askDepthUsd,
+        bidPrice: resting.buy?.price ?? null,
+        askPrice: resting.sell?.price ?? null,
+        quotedSpreadBps: plan.spreadBps,
+        skewBps: plan.skewBps,
+        inventory: inventory.position,
+        sessionPnlUsd: pnl,
+      });
     }
   }
 
@@ -266,8 +356,9 @@ export async function runMarketMaker(options: RunOptions): Promise<void> {
     const fills = simulateTradeFills(active, Number(trade.px));
     for (const fill of fills) {
       resting[fill.side] = undefined;
-      applyFill(inventory, fill.side, fill.size, fill.price);
-      logFill(fill.side, fill.size, fill.price, '[dry-run] simulated ');
+      const feeUsd = computeMakerFeeUsd(fill.size, fill.price, options.makerFeeBps);
+      const { realised } = applyFill(inventory, fill.side, fill.size, fill.price, feeUsd);
+      logFill(fill.side, fill.size, fill.price, feeUsd, realised, '[dry-run] simulated ');
     }
     if (fills.length > 0) {
       schedule(() => refreshQuotes(true));
@@ -286,7 +377,9 @@ export async function runMarketMaker(options: RunOptions): Promise<void> {
     seenFills.add(key);
     const side: Side = fill.side === 'B' ? 'buy' : 'sell';
     const size = Number(fill.sz);
-    applyFill(inventory, side, size, Number(fill.px), Number(fill.fee) || 0);
+    const price = Number(fill.px);
+    const feeUsd = Number(fill.fee) || 0;
+    const { realised } = applyFill(inventory, side, size, price, feeUsd);
     for (const quoteSide of ['buy', 'sell'] as Side[]) {
       if (resting[quoteSide]?.oid === fill.oid) {
         const current = resting[quoteSide];
@@ -298,12 +391,29 @@ export async function runMarketMaker(options: RunOptions): Promise<void> {
         }
       }
     }
-    logFill(side, size, Number(fill.px), '');
+    logFill(side, size, price, feeUsd, realised, '');
     schedule(() => refreshQuotes(true));
   }
 
   const ws = createWebsocketClient(options.testnet);
   ws.on('message', (event) => {
+    if (event.channel === 'l2Book') {
+      const data = event.data;
+      if (data.coin !== coin) {
+        return;
+      }
+      const bids = data.levels[0] ?? [];
+      const asks = data.levels[1] ?? [];
+      if (bids.length > 0 && asks.length > 0) {
+        try {
+          book = computeBookMetrics(bids, asks, options.depthLevels);
+          lastMarketUpdate = Date.now();
+        } catch {
+          // Keep the previous valid L2 snapshot if an update is incomplete.
+        }
+      }
+      return;
+    }
     if (event.channel === 'bbo') {
       const data = event.data;
       if (data.coin !== coin) {
@@ -312,8 +422,19 @@ export async function runMarketMaker(options: RunOptions): Promise<void> {
       const bid = data.bbo[0];
       const ask = data.bbo[1];
       if (bid && ask) {
-        book = { bestBid: Number(bid.px), bestAsk: Number(ask.px) };
-        lastMarketUpdate = Date.now();
+        const bestBid = Number(bid.px);
+        const bestAsk = Number(ask.px);
+        if (bestBid > 0 && bestAsk >= bestBid) {
+          const nextMid = (bestBid + bestAsk) / 2;
+          book = {
+            ...book,
+            bestBid,
+            bestAsk,
+            mid: nextMid,
+            marketSpreadBps: nextMid > 0 ? ((bestAsk - bestBid) / nextMid) * 10_000 : 0,
+          };
+          lastMarketUpdate = Date.now();
+        }
       }
       return;
     }
@@ -335,12 +456,13 @@ export async function runMarketMaker(options: RunOptions): Promise<void> {
     console.error('WebSocket notice: ' + JSON.stringify(event.event ?? event));
   });
 
+  await ws.subscribe({ type: 'l2Book', coin });
   await ws.subscribe({ type: 'bbo', coin });
   await ws.subscribe({ type: 'trades', coin });
   if (address) {
     await ws.subscribe({ type: 'userFills', user: address });
   }
-  console.log('Streaming bbo and trades' + (address ? ' and account fills' : '') + '. Press Ctrl+C to stop.\n');
+  console.log('Streaming l2Book, bbo and trades' + (address ? ' and account fills' : '') + '. Press Ctrl+C to stop.\n');
 
   await refreshQuotes(true);
 
@@ -381,16 +503,55 @@ export async function runMarketMaker(options: RunOptions): Promise<void> {
     }
   }
 
-  console.log('\n' + (stopReason ?? 'Stopped.'));
+  const endTimeMs = Date.now();
+  const durationSeconds = Math.max(0, (endTimeMs - startTimeMs) / 1000);
+  const endMid = mid();
+  const { pnl: finalSessionPnl } = updateDrawdownMetrics();
+  const finalUnrealised = unrealisedPnl(inventory, endMid);
+  const makerFeeImpactUsd = -inventory.fees;
+  const netInventoryUsd = inventory.position * endMid;
+  const finalStopReason = stopReason ?? 'Stopped.';
+
+  logger?.write({
+    type: 'session_summary',
+    timestamp: new Date(endTimeMs).toISOString(),
+    coin,
+    network: networkLabel(options.testnet),
+    mode,
+    stopReason: finalStopReason,
+    durationSeconds: Number(durationSeconds.toFixed(2)),
+    quotesPlaced,
+    requotes,
+    fills: inventory.fills,
+    boughtSize: inventory.boughtSize,
+    soldSize: inventory.soldSize,
+    netInventory: inventory.position,
+    netInventoryUsd,
+    realisedPnlUsd: inventory.realisedPnl,
+    unrealisedPnlUsd: finalUnrealised,
+    makerFeeImpactUsd,
+    sessionPnlUsd: finalSessionPnl,
+    peakSessionPnlUsd: peakSessionPnl,
+    maxDrawdownUsd: maxObservedDrawdownUsd,
+    endMid,
+  });
+
+  console.log('\n' + finalStopReason);
+  console.log('Session summary (' + mode + ', ' + formatNumber(durationSeconds, 1) + 's)');
   console.log(
-    'Summary (' + mode + '): ' + inventory.fills + ' fills, bought ' + formatNumber(inventory.boughtSize, 6) + ', sold ' +
-      formatNumber(inventory.soldSize, 6) + ' ' + coin + ', ' + quotesPlaced + ' quotes placed, ' + requotes + ' requotes.',
+    padTable([
+      ['Quotes placed', formatNumber(quotesPlaced, 0) + ' (' + formatNumber(requotes, 0) + ' requotes)'],
+      ['Fills', formatNumber(inventory.fills, 0) + ' (bought ' + formatNumber(inventory.boughtSize, 6) + ', sold ' + formatNumber(inventory.soldSize, 6) + ' ' + coin + ')'],
+      ['Maker fee / rebate impact', formatSigned(makerFeeImpactUsd, 4) + ' USD'],
+      ['Net inventory', formatNumber(inventory.position, 6) + ' ' + coin + ' (' + formatSigned(netInventoryUsd, 2) + ' USD at mid ' + formatPriceDisplay(endMid) + ')'],
+      ['Realised PnL', formatSigned(inventory.realisedPnl, 4) + ' USD'],
+      ['Unrealised PnL', formatSigned(finalUnrealised, 4) + ' USD'],
+      ['Mark-to-market session PnL', formatSigned(finalSessionPnl, 4) + ' USD (peak ' + formatSigned(peakSessionPnl, 4) + ', max drawdown ' + formatNumber(maxObservedDrawdownUsd, 4) + ' USD)'],
+    ]),
   );
-  console.log(
-    'Ending inventory ' + formatNumber(inventory.position, 6) + ' ' + coin + ', realised ' +
-      formatSigned(inventory.realisedPnl) + ' USD, session PnL ' + formatSigned(sessionPnl()) + ' USD at mid ' +
-      formatPriceDisplay(mid()),
-  );
+  if (logger) {
+    console.log('Session log written: ' + logger.path + ' (' + logger.recordsWritten + ' JSONL records)');
+  }
   if (!options.live) {
     console.log('Dry-run: no orders were submitted. Add --live to place post-only quotes.');
   }

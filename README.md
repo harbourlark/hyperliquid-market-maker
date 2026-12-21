@@ -4,17 +4,19 @@
 
 A TypeScript market making bot for Hyperliquid perpetuals, built with [`@siebly/hyperliquid-api`](https://www.npmjs.com/package/@siebly/hyperliquid-api), the leading community maintained open-source SDK for Hyperliquid.
 
-It computes Avellaneda-Stoikov reservation prices and spreads from realised volatility, skews quotes against inventory, and streams live `bbo` and `trades` WebSocket feeds. Dry-run mode is on by default so you can inspect quoting and simulated fills before sending an order. Add `--live` to place post-only (`Alo`) limit quotes on Hyperliquid.
+It computes Avellaneda-Stoikov reservation prices and spreads from realised volatility, skews quotes against inventory, tracks live L2 order book spread and imbalance, and streams `l2Book`, `bbo` and `trades` WebSocket feeds. Dry-run mode (`--dry-run`) is on by default so you can inspect quoting, maker fee impact and simulated fills before sending an order. Add `--live` to place post-only (`Alo`) limit quotes on Hyperliquid.
 
 ## Features
 
 - **Avellaneda-Stoikov quoting**: computes reservation price and optimal spread from rolling one-minute realised volatility (`gamma`, `kappa`, `horizon`), then clamps the spread between `--min-spread-bps` and `--max-spread-bps`.
+- **Live L2 order book metrics**: reads top-of-book market spread (in basis points), top-N bid/ask depth in USD (`--depth-levels`) and order book imbalance in both `quote` and `run`.
 - **Inventory skew and caps**: shifts quotes to shed excess long or short inventory and pauses the side that would breach `--max-inventory-usd`.
 - **Post-only quotes**: keeps bids below the best ask and asks above the best bid, submitting `Alo` limit orders in live mode and batch-cancelling stale quotes when the mid moves past `--requote-bps`.
-- **Live WebSocket feeds**: subscribes to `bbo`, `trades` and (with an account address) `userFills` via `WebsocketClient` with a 10 second connection timeout.
-- **Dry-run simulation**: simulates fills from the live `trades` stream and reports inventory, realised profit and session PnL without placing any orders.
-- **Kill switches**: stops quoting and cancels resting live orders if session loss hits `--max-loss-usd` or market data stalls for `--stale` seconds.
-- **Account tools**: `quote` previews quotes as a table or JSON, `status` shows account equity, inventory and open orders, and `cancel` lists or cancels open orders.
+- **Live WebSocket feeds**: subscribes to `l2Book`, `bbo`, `trades` and (with an account address) `userFills` via `WebsocketClient` with a 10 second connection timeout.
+- **Dry-run simulation and maker fee modelling**: simulates fills from the live `trades` stream with configurable `--maker-fee-bps` (positive for fees, negative for maker rebates) and reports realised, unrealised and mark-to-market session PnL without placing any orders.
+- **Risk circuit breakers**: stops quoting and cancels resting live orders if session loss hits `--max-loss-usd`, peak-to-trough drawdown hits `--max-drawdown-usd`, or market data stalls for `--stale` seconds.
+- **Structured JSONL session export**: pass `--out <path>` to record every quote, fill, circuit breaker trigger and end-of-run summary as newline-delimited JSON.
+- **Account tools**: `quote` previews quotes and L2 metrics as a table or JSON, `status` shows account equity, inventory and open orders, and `cancel` lists or cancels open orders.
 - **Mainnet and testnet**: pass `--testnet` to any command.
 
 ## Requirements
@@ -48,7 +50,7 @@ cp .env.example .env
 
 ## Examples
 
-### Preview quotes (`quote`)
+### Preview quotes and L2 book metrics (`quote`)
 
 ```bash
 node dist/cli.js quote --coin BTC
@@ -58,18 +60,20 @@ Example output:
 
 ```text
 BTC perpetual on mainnet
-Best bid                     46,579
-Best ask                     46,580
-Mid                          46,579.5
-Volatility (1m, 61 candles)  3.48 bps
+Best bid                     45,231
+Best ask                     45,232
+Mid                          45,231.5
+Market spread                0.22 bps
+L2 depth (top 5)             bid 157,506 USD | ask 770,159 USD | imbalance -0.66
+Volatility (1m, 61 candles)  10.73 bps
 Inventory                    0 BTC (0 order sizes)
-Reservation price            46,579.5 (skew 0 bps)
-Model spread                 13.43 bps
-Quoted spread                13.43 bps
+Reservation price            45,231.5 (skew 0 bps)
+Model spread                 116.39 bps
+Quoted spread                40 bps
 
 Side  Price   Size     Notional (USD)
-bid   46,548  0.00054  25.14
-ask   46,611  0.00054  25.17
+bid   45,141  0.00055  24.83
+ask   45,322  0.00055  24.93
 ```
 
 With an existing long position, the reservation price shifts down to encourage sells and keep the ask passive:
@@ -78,60 +82,53 @@ With an existing long position, the reservation price shifts down to encourage s
 node dist/cli.js quote --coin ETH --inventory 0.05
 ```
 
-Example output:
+Add `--json` for machine-readable output (including L2 depth and imbalance fields), `--depth-levels 10` to widen the depth window, or `--testnet` for Hyperliquid testnet.
 
-```text
-ETH perpetual on mainnet
-Best bid                     1,551.8
-Best ask                     1,551.9
-Mid                          1,551.85
-Volatility (1m, 61 candles)  3.76 bps
-Inventory                    0.05 ETH (3.1 order sizes)
-Reservation price            1,545.04 (skew -43.89 bps)
-Model spread                 15.43 bps
-Quoted spread                15.43 bps
-
-Side  Price    Size    Notional (USD)
-bid   1,543.8  0.0161  24.86
-ask   1,551.9  0.0161  24.99
-Note: ask held at the mid after the inventory skew
-```
-
-Add `--json` for machine-readable output, or `--testnet` for Hyperliquid testnet.
-
-### Live WebSocket dry-run (`run`)
+### Live WebSocket dry-run with JSONL export (`run --dry-run`)
 
 ```bash
-node dist/cli.js run --coin HYPE --duration 90 --min-spread-bps 1 --max-spread-bps 4
+node dist/cli.js run --coin ETH --dry-run --duration 25 --min-spread-bps 1 --max-spread-bps 4 --max-drawdown-usd 10 --maker-fee-bps 1.5 --out sessions/eth.jsonl
 ```
 
 Example output:
 
 ```text
-Market maker for HYPE on mainnet (dry-run)
-Order size 25 USD, gamma 0.1, kappa 1.5, horizon 10 min, spread 1 to 4 bps, inventory cap 250 USD, loss limit 25 USD
-Starting inventory 0 HYPE
+Market maker for ETH on mainnet (dry-run)
+Order size 25 USD, gamma 0.1, kappa 1.5, horizon 10 min, spread 1 to 4 bps, inventory cap 250 USD, loss limit 25 USD, drawdown limit 10 USD, maker fee +1.5 bps
+Starting inventory 0 ETH | JSONL export: sessions/eth.jsonl
 
-Streaming bbo and trades. Press Ctrl+C to stop.
+Streaming l2Book, bbo and trades. Press Ctrl+C to stop.
 
-[08:58:46.517] [dry-run] quotes mid 66.3735 | bid 66.36 | ask 66.387 | spread 4 bps | skew 0 bps | inv 0
-[08:58:46.973] [dry-run] simulated sell filled: 0.38 HYPE at 66.387. Inventory -0.38, session PnL +0.01 USD
-[08:58:46.974] [dry-run] quotes mid 66.3735 | bid 66.372 | ask 66.641 | spread 4 bps | skew 38.17 bps | inv -0.38
-[08:58:48.425] [dry-run] simulated buy filled: 0.38 HYPE at 66.372. Inventory 0, session PnL +0.01 USD
-[08:58:48.426] [dry-run] quotes mid 66.3675 | bid 66.354 | ask 66.381 | spread 4 bps | skew 0 bps | inv 0
+[15:50:16.926] [dry-run] quotes mid 1,480.35 | bid 1,480 | ask 1,480.7 | spread 4 bps | book 0.68 bps | imb -0.05 | skew 0 bps | inv 0
+[15:50:17.441] [dry-run] simulated sell filled: 0.0169 ETH at 1,480.7 (fee +0.0038 USD). Inventory -0.0169, session PnL +0.0022 USD
+[15:50:17.443] [dry-run] quotes mid 1,480.35 | bid 1,480.3 | ask 1,500.2 | spread 4 bps | book 0.68 bps | imb -0.02 | skew +131.88 bps | inv -0.0169
+[15:50:19.536] [dry-run] simulated buy filled: 0.0169 ETH at 1,480.3 (fee +0.0038 USD). Inventory 0, session PnL -0.0007 USD
+[15:50:19.538] [dry-run] quotes mid 1,479.95 | bid 1,479.6 | ask 1,480.3 | spread 4 bps | book 0.68 bps | imb -0.02 | skew 0 bps | inv 0
+[15:50:21.664] [dry-run] simulated buy filled: 0.0169 ETH at 1,479.6 (fee +0.0038 USD). Inventory 0.0169, session PnL -0.007 USD
+[15:50:21.665] [dry-run] quotes mid 1,479.45 | bid 1,459.6 | ask 1,479.5 | spread 4 bps | book 0.68 bps | imb -0.02 | skew -131.8 bps | inv 0.0169
+[15:50:22.547] [dry-run] simulated sell filled: 0.0169 ETH at 1,479.5 (fee +0.0038 USD). Inventory 0, session PnL -0.0099 USD
 ...
 Stopped.
-Summary (dry-run): 4 fills, bought 0.76, sold 0.76 HYPE, 22 quotes placed, 16 requotes.
-Ending inventory 0 HYPE, realised 0 USD, session PnL 0 USD at mid 66.3595
+Session summary (dry-run, 25.7s)
+Quotes placed               16 (10 requotes)
+Fills                       4 (bought 0.0338, sold 0.0338 ETH)
+Maker fee / rebate impact   -0.015 USD
+Net inventory               0 ETH (0 USD at mid 1,480.35)
+Realised PnL                +0.0051 USD
+Unrealised PnL              0 USD
+Mark-to-market session PnL  -0.0099 USD (peak +0.0022, max drawdown 0.0121 USD)
+Session log written: sessions/eth.jsonl (14 JSONL records)
 Dry-run: no orders were submitted. Add --live to place post-only quotes.
 ```
+
+The JSONL export writes structured `session_start`, `quote`, `fill`, `circuit_breaker` and `session_summary` records for post-session analysis.
 
 ### Live quoting (`run --live`)
 
 Start on testnet first with a dedicated API wallet:
 
 ```bash
-node dist/cli.js run --coin BTC --order-usd 25 --max-inventory-usd 100 --max-loss-usd 15 --testnet --live
+node dist/cli.js run --coin BTC --order-usd 25 --max-inventory-usd 100 --max-loss-usd 15 --max-drawdown-usd 10 --testnet --live
 ```
 
 Press `Ctrl+C` to stop. The bot cancels its resting quotes on exit.
@@ -151,6 +148,7 @@ With mid price `s`, inventory `q` (in multiples of `--order-usd`), volatility `s
 - Reservation shift: `-q * gamma * sigma^2 * tau` bps
 - Model full spread: `gamma * sigma^2 * tau + (2 / gamma) * ln(1 + gamma / kappa)` bps
 - Bid and ask are placed half a spread around the reservation price, rounded to Hyperliquid's five significant figures and `6 - szDecimals` decimal rule, and kept passive against the top of book.
+- Order book imbalance across the top `N` L2 levels is `(bidDepthUsd - askDepthUsd) / (bidDepthUsd + askDepthUsd)`, bounded between `-1` (ask heavy) and `+1` (bid heavy).
 
 ## Options
 
@@ -165,12 +163,17 @@ With mid price `s`, inventory `q` (in multiples of `--order-usd`), volatility `s
 | `--max-spread-bps <BPS>` | `40` | Maximum full spread in basis points. |
 | `--max-inventory-usd <USD>` | `max(250, 10x order)` | Maximum absolute inventory per side. |
 | `--max-loss-usd <USD>` | `25` | Kill switch on session loss (`0` disables it). |
+| `--max-drawdown-usd <USD>` | `0` | Circuit breaker on peak-to-trough drawdown (`0` disables it). |
+| `--maker-fee-bps <BPS>` | `1.5` | Dry-run maker fee in basis points (use a negative value for maker rebates). |
+| `--depth-levels <N>` | `5` | L2 order book levels per side for depth and imbalance metrics (`1` to `20`). |
 | `--requote-bps <BPS>` | `1` | Keep a resting quote within this distance of the target price. |
 | `--refresh <SECONDS>` | `2` | Minimum seconds between requotes. |
 | `--stale <SECONDS>` | `30` | Kill switch when market data stops arriving. |
 | `--vol-window <MINUTES>` | `60` | One-minute candles used for realised volatility. |
 | `--inventory <COINS>` | `0` (or live position) | Starting inventory for `quote` and dry-run `run`. |
 | `--duration <SECONDS>` | unlimited | Stop `run` after this many seconds. |
+| `--out <PATH>` | off | Export quotes, fills, circuit breaker events and summary as JSONL. |
+| `--dry-run` | on | Simulate quoting on live WebSocket feeds without submitting orders. |
 | `--live` | off | Submit post-only `Alo` orders in `run` or cancel orders in `cancel`. |
 | `--testnet` | off | Use Hyperliquid testnet. |
 | `--json` | off | Output JSON from `quote`. |
@@ -192,7 +195,7 @@ npm run build
 ## Links
 
 - [`@siebly/hyperliquid-api` on npm](https://www.npmjs.com/package/@siebly/hyperliquid-api)
-- [Hyperliquid TypeScript SDK docs](https://docs.siebly.com/hyperliquid/)
+- [Hyperliquid API SDK documentation](https://docs.siebly.com/hyperliquid/)
 - [Siebly](https://siebly.com/)
 - [Siebly SDK overview](https://siebly.io/)
 - [Siebly blog](https://blog.siebly.io/)
