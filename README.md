@@ -199,6 +199,7 @@ npm run build
 - [Siebly](https://siebly.com/)
 - [Siebly SDK overview](https://siebly.io/)
 - [Siebly blog](https://blog.siebly.io/)
+- Video walkthrough: [Hyperliquid Market Making Bot in TypeScript: SDK Tutorial](https://youtu.be/f0PlFyxBrk8)
 
 ## Licence
 

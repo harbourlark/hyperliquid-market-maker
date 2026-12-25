@@ -36,7 +36,7 @@
     "node": ">=20"
   },
   "dependencies": {
-    "@siebly/hyperliquid-api": "^1.0.5"
+    "@siebly/hyperliquid-api": "^1.2.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
