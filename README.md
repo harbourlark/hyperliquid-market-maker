@@ -25,6 +25,19 @@ It computes Avellaneda-Stoikov reservation prices and spreads from realised vola
 
 ## Installation
 
+From npm, with Node.js 20 or newer:
+
+```bash
+# Run without installing
+npx --yes hyperliquid-market-maker --help
+
+# Or install globally, which adds the hl-mm command
+npm install -g hyperliquid-market-maker
+hl-mm --help
+```
+
+Or from a clone of this repository:
+
 ```bash
 git clone https://github.com/harbourlark/hyperliquid-market-maker.git
 cd hyperliquid-market-maker

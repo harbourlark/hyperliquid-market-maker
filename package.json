@@ -41,5 +41,14 @@
   "devDependencies": {
     "@types/node": "^26.6.12",
     "typescript": "^7.1.2"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/harbourlark/hyperliquid-market-maker.git"
+  },
+  "homepage": "https://github.com/harbourlark/hyperliquid-market-maker#readme",
+  "bugs": {
+    "url": "https://github.com/harbourlark/hyperliquid-market-maker/issues"
+  },
+  "author": "harbourlark"
 }
